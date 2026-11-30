@@ -6,6 +6,13 @@ the switch to scriv were reconstructed from the git history.
 
 <!-- scriv-insert-here -->
 
+<a id='changelog-2026.11.30.1'></a>
+## 2026.11.30.1 (2026-11-30)
+
+### Added
+
+- `b2b_dashboard`: `/learners`' `completion_status` accepts `not_enrolled_in_any`, which selects learners with no entry for any of the selected courses, or for any of the contract's courses when none is selected, so the dashboard's Not enrolled tile can count and link to members with no enrollment (mitodl/hq#14470). It is the counterpart of `not_enrolled`, which selects learners missing at least one. A learner enrolled only in courses `/courses` doesn't list has no entry, so it selects them too. As with `not_enrolled`, a selected course that isn't on the contract selects nobody, and `needs_attention` never matches it. With no course selected, it selects every member of a contract for which `/courses` lists no course, since none of them has an entry.
+
 <a id='changelog-2026.11.23.1'></a>
 ## 2026.11.23.1 (2026-11-23)
 
