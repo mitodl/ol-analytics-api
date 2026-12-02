@@ -74,6 +74,7 @@ def _row(**overrides):
         "problems_attempted": None,
         "chatbot_interactions": None,
         "needs_attention": None,
+        "is_inactive": None,
         **overrides,
     }
 
@@ -652,6 +653,7 @@ def test_the_model_gates_every_outcome_the_query_projects():
     assert set(learner_models._OUTCOME_FIELDS) == {  # noqa: SLF001
         *learner_queries._OUTCOMES,  # noqa: SLF001
         "needs_attention",
+        "is_inactive",
     }
 
 

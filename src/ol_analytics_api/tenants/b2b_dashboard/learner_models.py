@@ -64,6 +64,10 @@ developer detail lives here instead:
   browser's own "today" can be a day off from. It is consent-gated, so it is
   NULL exactly when the other outcome fields are; it is never NULL otherwise,
   not even on a row with no ``last_active_on``.
+- ``is_inactive`` is ``needs_attention`` on an ``in_progress`` row only, from
+  the ``learner_queries._Records.inactive`` expression that the
+  ``in_progress_inactive`` filter reads, so the two can't disagree
+  (mitodl/hq#14648). It is consent-gated in the same way.
 """
 
 from __future__ import annotations
@@ -100,6 +104,7 @@ _OUTCOME_FIELDS = (
     "problems_attempted",
     "chatbot_interactions",
     "needs_attention",
+    "is_inactive",
 )
 
 _HIDDEN = "Hidden if the learner hasn't agreed to share their progress."
@@ -238,6 +243,13 @@ class RunEnrollment(BaseModel):
             "are still working through it and their last recorded activity was at least 30 "
             "days ago. False while they are passing or hold an unrevoked certificate, since "
             f"going quiet after finishing is expected. {_HIDDEN}"
+        )
+    )
+    is_inactive: bool | None = Field(
+        description=(
+            "Whether the learner is still working through the course and their last recorded "
+            "activity was at least 30 days ago. False if they haven't started or have finished. "
+            f"{_HIDDEN}"
         )
     )
 

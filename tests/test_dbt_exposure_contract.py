@@ -353,7 +353,7 @@ _HAND_WRITTEN = [
         for sort in learner_queries.SortKey
         for include_inactive in (False, True)
     ),
-    # needs_attention switches off the not_enrolled branch, so a case per branch.
+    # needs_attention switches off the per-learner branches, so a case per branch.
     *(
         _Query(
             f"learner_queries.learners (needs_attention={needs_attention})",
@@ -367,8 +367,11 @@ _HAND_WRITTEN = [
                     completion_statuses=(
                         "passed",
                         "unknown",
+                        learner_queries.IN_PROGRESS_INACTIVE,
                         learner_queries.NOT_ENROLLED,
                         learner_queries.NOT_ENROLLED_IN_ANY,
+                        learner_queries.COMPLETED_IN_ALL,
+                        learner_queries.INACTIVE_IN_ALL,
                     ),
                     courserun_readable_ids=("course-v1:MITx+1+1T2026", "course-v1:MITx+2+1T2026"),
                     course_readable_ids=("course-v1:MITx+1",),

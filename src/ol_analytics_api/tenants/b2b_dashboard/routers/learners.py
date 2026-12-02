@@ -69,7 +69,9 @@ router = APIRouter(
 # filter below. It is a subset of `not_started` and `in_progress` and never
 # selects rows currently classified as `passed` or `certified`, but that
 # makes it no easier to express as a status: it still has to compose with
-# whichever of those two a caller asked for.
+# whichever of those two a caller asked for. /learners' `in_progress_inactive`
+# is a status anyway: a /learners status selects learners, not rows, and
+# nothing there sums to a total, so it can overlap `in_progress` freely.
 class CompletionStatusFilter(StrEnum):
     NOT_STARTED = "not_started"
     IN_PROGRESS = "in_progress"
@@ -78,17 +80,22 @@ class CompletionStatusFilter(StrEnum):
     UNKNOWN = "unknown"
 
 
-# /learners' status filter: CompletionStatusFilter plus `not_enrolled` and
-# `not_enrolled_in_any`, which match a missing enrollment, so /learner-progress,
-# one row per enrollment, has nothing for them to select.
+# /learners' status filter: CompletionStatusFilter plus `in_progress_inactive`
+# and the per-learner statuses. `not_enrolled` and `not_enrolled_in_any` match a
+# missing enrollment, and `completed_in_all` and `inactive_in_all` all of a
+# learner's courses, so /learner-progress, one row per enrollment, has nothing
+# for them to select.
 class LearnerStatusFilter(StrEnum):
     NOT_STARTED = "not_started"
     IN_PROGRESS = "in_progress"
     PASSED = "passed"
     CERTIFIED = "certified"
     UNKNOWN = "unknown"
+    IN_PROGRESS_INACTIVE = learner_queries.IN_PROGRESS_INACTIVE
     NOT_ENROLLED = learner_queries.NOT_ENROLLED
     NOT_ENROLLED_IN_ANY = learner_queries.NOT_ENROLLED_IN_ANY
+    COMPLETED_IN_ALL = learner_queries.COMPLETED_IN_ALL
+    INACTIVE_IN_ALL = learner_queries.INACTIVE_IN_ALL
 
 
 SearchParam = Annotated[
@@ -107,10 +114,14 @@ LearnerStatusParam = Annotated[
     Query(
         description=(
             "Repeat for several. `unknown` matches nobody, because learners with withheld "
-            "outcomes aren't listed. `not_enrolled` selects learners missing an enrollment "
-            "in at least one selected module, or in at least one of the contract's modules "
-            "when none is selected. `not_enrolled_in_any` selects learners with no "
-            "enrollment in any of them."
+            "outcomes aren't listed. `in_progress_inactive` selects an `in_progress` "
+            "enrollment that needs attention. `not_enrolled` selects learners missing an "
+            "enrollment in at least one selected module, or in at least one of the "
+            "contract's modules when none is selected. `not_enrolled_in_any` selects learners "
+            "with no enrollment in any of them. `completed_in_all` selects learners who "
+            "passed or certified in every one of them that has started, and nobody when "
+            "none has. `inactive_in_all` selects learners with an `in_progress_inactive` "
+            "enrollment in them and no other `in_progress` one."
         ),
         default_factory=list,
     ),
@@ -243,13 +254,16 @@ async def learner_progress(  # noqa: PLR0913
         "listed when at least one of their entries matches every filter at once, "
         "or, for `not_enrolled`, when they have no entry for at least one of the "
         "selected courses, or, for `not_enrolled_in_any`, for any of them. "
+        "`completed_in_all` and `inactive_in_all` also read every entry in the selected "
+        "courses together. "
         "Their other entries are returned too, whether or not they match. `limit` "
         "and `offset` count learners, not enrollments. `completion_status`, "
         "`course_readable_id`, `courserun_readable_id` and `needs_attention` narrow "
         "together: several values of one filter OR, and different filters AND on a single "
         "entry. `courserun_readable_id` matches the run an entry shows, and selects that "
-        "run's course for `not_enrolled` and `not_enrolled_in_any`. `needs_attention` "
-        "never matches either, since neither has an enrollment to judge."
+        "run's course for `not_enrolled`, `not_enrolled_in_any`, `completed_in_all` and "
+        "`inactive_in_all`. `needs_attention` never matches any of those four, since none "
+        "judges a single enrollment."
     ),
 )
 async def learners(  # noqa: PLR0913
