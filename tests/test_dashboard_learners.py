@@ -914,6 +914,9 @@ def test_completed_in_all_is_passed_in_every_course_that_has_started(mv):
     assert completed() == ["fay"]
     learners, _ = _run(mv, completion_statuses=_COMPLETED_IN_ALL, courserun_readable_ids=("run-3",))
     assert list(_shape(learners)) == ["fay"]
+    # Both narrowings at once bind in order: the course in WHERE, the run in HAVING.
+    both = {"course_readable_ids": ("course-3",), "courserun_readable_ids": ("run-3",)}
+    assert list(_shape(_run(mv, completion_statuses=_COMPLETED_IN_ALL, **both)[0])) == ["fay"]
     # With no course started, nobody can have finished them all.
     mv.conn.execute(f"UPDATE {modules} SET courserun_start_on = '2027-01-01T00:00:00'")  # noqa: S608
     assert _run(mv, completion_statuses=_COMPLETED_IN_ALL) == ([], 0)
