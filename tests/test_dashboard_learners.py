@@ -80,6 +80,7 @@ def _row(**overrides):
         "problems_attempted": 4,
         "chatbot_interactions": 1,
         "needs_attention": 0,
+        "is_inactive": 0,
         **overrides,
     }
 
@@ -247,11 +248,23 @@ async def test_page_and_count_share_one_filter_and_one_date(app):
     assert pool.as_of_call()[1] == (settings.learner_records_schema, learner_queries.MEMBER_MV)
 
 
-async def test_not_enrolled_is_a_status_of_learners_only(app):
+_PER_LEARNER_STATUSES = [
+    learner_queries.NOT_ENROLLED,
+    learner_queries.NOT_ENROLLED_IN_ANY,
+    learner_queries.COMPLETED_IN_ALL,
+    learner_queries.INACTIVE_IN_ALL,
+]
+
+
+def test_learners_statuses_are_learner_progress_s_plus_their_own():
     # A status added to /learner-progress's filter must reach /learners' too.
-    missing = {learner_queries.NOT_ENROLLED, learner_queries.NOT_ENROLLED_IN_ANY}
-    assert set(LearnerStatusFilter) == {*CompletionStatusFilter, *missing}
-    params = {"completion_status": ["not_enrolled"]}
+    own = {learner_queries.IN_PROGRESS_INACTIVE, *_PER_LEARNER_STATUSES}
+    assert set(LearnerStatusFilter) == {*CompletionStatusFilter, *own}
+
+
+@pytest.mark.parametrize("status", _PER_LEARNER_STATUSES)
+async def test_per_learner_statuses_are_statuses_of_learners_only(app, status):
+    params = {"completion_status": [status]}
     pool = _FakePool()
     assert (await _get(app, pool, params=params)).status_code == 200
     # The modules it checks are the contract's, read in the same statement.
@@ -263,6 +276,17 @@ async def test_not_enrolled_is_a_status_of_learners_only(app):
     await _get(app, pool, params={"completion_status": ["passed"]})
     assert " modules AS (" not in pool.page_call()[0]
     # /learner-progress has a row per enrollment, so nothing for it to select.
+    progress = PATH.removesuffix("/learners") + "/learner-progress"
+    assert (await _get(app, _FakePool(), params=params, path=progress)).status_code == 422
+
+
+async def test_in_progress_inactive_is_a_status_of_learners_only(app):
+    # A row predicate, so it needs no modules, but /learner-progress's
+    # status buckets each row once, and it would overlap in_progress.
+    params = {"completion_status": [learner_queries.IN_PROGRESS_INACTIVE]}
+    pool = _FakePool()
+    assert (await _get(app, pool, params=params)).status_code == 200
+    assert " modules AS (" not in pool.page_call()[0]
     progress = PATH.removesuffix("/learners") + "/learner-progress"
     assert (await _get(app, _FakePool(), params=params, path=progress)).status_code == 422
 
@@ -439,19 +463,19 @@ def mv(monkeypatch):
     conn.row_factory = sqlite3.Row
     conn.execute(f"ATTACH ':memory:' AS {schema}")
     conn.execute(f"CREATE TABLE {table} ({', '.join(_MEMBER_MV_COLUMNS)})")
-    # The contract's modules, which not_enrolled checks. Another contract's
-    # module must not count.
+    # The contract's modules, which the per-learner statuses check. Another
+    # contract's module must not count.
     modules = f"{schema}.{learner_queries.CONTRACT_COURSERUN_MV}"
     conn.execute(
         f"CREATE TABLE {modules} (sso_organization_id, contract_id, courserun_readable_id,"
-        " course_readable_id, course_order_in_program)"
+        " course_readable_id, course_order_in_program, courserun_start_on)"
     )
 
-    def listed(run, course, order=1, contract_id=CONTRACT_ID):
+    def listed(run, course, order=1, contract_id=CONTRACT_ID, start=None):
         """A contract run; order None puts its course in none of the contract's programs."""
         conn.execute(
-            f"INSERT INTO {modules} VALUES (?, ?, ?, ?, ?)",  # noqa: S608
-            (ORG_ID, contract_id, run, course, order),
+            f"INSERT INTO {modules} VALUES (?, ?, ?, ?, ?, ?)",  # noqa: S608
+            (ORG_ID, contract_id, run, course, order, start),
         )
 
     for order, run in enumerate(_MODULES, start=1):
@@ -754,8 +778,8 @@ def test_not_enrolled_ors_with_the_other_statuses(mv):
     # Every status at once lists every member, as no filter does.
     every = (
         *("not_started", "in_progress", "passed", "certified", "unknown"),
-        *_NOT_ENROLLED,
-        *_NOT_ENROLLED_IN_ANY,
+        *_IN_PROGRESS_INACTIVE,
+        *_PER_LEARNER_STATUSES,
     )
     assert _run(mv, completion_statuses=every) == _run(mv)
     for modules in (("run-1",), ("run-1", "run-3")):
@@ -763,16 +787,139 @@ def test_not_enrolled_ors_with_the_other_statuses(mv):
         assert (list(_shape(learners)), total) == ([*_ALL_ORDER[:5], "ned", *_ALL_ORDER[5:]], 8)
 
 
-@pytest.mark.parametrize("missing", [_NOT_ENROLLED, _NOT_ENROLLED_IN_ANY])
+_IN_PROGRESS_INACTIVE = (learner_queries.IN_PROGRESS_INACTIVE,)
+_COMPLETED_IN_ALL = (learner_queries.COMPLETED_IN_ALL,)
+_INACTIVE_IN_ALL = (learner_queries.INACTIVE_IN_ALL,)
+_FAY = ("fay", "Fay", "fay@x", True)
+
+
+def _complete(mv, learner=_FAY):
+    """``learner`` passed or certified in every one of the contract's courses."""
+    for run, outcome in (("run-1", _PASSED), ("run-2", _PASSED), ("run-3", _CERTIFIED)):
+        mv.insert(learner, run, outcome)
+
+
+@pytest.mark.parametrize(
+    "status", [_NOT_ENROLLED, _NOT_ENROLLED_IN_ANY, _COMPLETED_IN_ALL, _INACTIVE_IN_ALL]
+)
 @pytest.mark.parametrize("needs_attention", [True, False])
-def test_needs_attention_never_matches_not_enrolled(mv, needs_attention, missing):
+def test_needs_attention_never_matches_a_per_learner_status(mv, needs_attention, status):
     mv.member(_NED)
-    assert _run(mv, completion_statuses=missing, needs_attention=needs_attention) == ([], 0)
+    _complete(mv)
+    assert _run(mv, completion_statuses=status, needs_attention=needs_attention) == ([], 0)
     # It still narrows the other statuses: ann's in-progress run-2 is quiet.
     learners, _ = _run(
-        mv, completion_statuses=("in_progress", *missing), needs_attention=needs_attention
+        mv, completion_statuses=("in_progress", *status), needs_attention=needs_attention
     )
     assert list(_shape(learners)) == (["ann"] if needs_attention else ["bob", "cy", "dee"])
+
+
+def test_in_progress_inactive_is_a_quiet_in_progress_entry(mv):
+    # ann is quiet in run-2. The gus pair never started, which needs
+    # attention but isn't inactive.
+    learners, total = _run(mv, completion_statuses=_IN_PROGRESS_INACTIVE)
+    assert (list(_shape(learners)), total) == (["ann"], 1)
+    assert _run(mv, completion_statuses=_IN_PROGRESS_INACTIVE) == _run(
+        mv, completion_statuses=("in_progress",), needs_attention=True
+    )
+    # A row predicate, so a module narrows it on the same entry.
+    for run, matched in (("run-1", []), ("run-2", ["ann"])):
+        learners, _ = _run(
+            mv, completion_statuses=_IN_PROGRESS_INACTIVE, courserun_readable_ids=(run,)
+        )
+        assert list(_shape(learners)) == matched
+
+
+def test_is_inactive_marks_the_entries_in_progress_inactive_selects(mv):
+    marks = {
+        learner.learner_id: [e.is_inactive for e in learner.enrollments] for learner in _run(mv)[0]
+    }
+    # needs_attention also marks ann's run-3 and the gus pair's, which never started.
+    assert marks == {
+        "ann": [False, True, False],
+        "bob": [False, False],
+        "eve": [None, None],
+        "gus-a": [False],
+        "gus-b": [False],
+        "cy": [False],
+        "dee": [False],
+    }
+
+
+def test_inactive_in_all_is_quiet_in_every_in_progress_course(mv):
+    # ann's pass in run-1 and unstarted run-3 don't count: she's quiet in
+    # run-2, her one course in progress. bob, cy and dee are active in theirs.
+    for learner, outcomes in (
+        (("jo", "Jo", "jo@x", True), [_STALE, _STALE]),
+        # Quiet in one course and active in the other.
+        (("ivy", "Ivy", "ivy@x", True), [_STALE, _RECENT]),
+        # A grade with no tracked activity has no date to judge, so it's active.
+        (("kit", "Kit", "kit@x", True), [_STALE, {"completion_status": "in_progress"}]),
+        # Withheld, so nothing about their progress selects them.
+        (("lu", "Lu", "lu@x", False), [_STALE, _STALE]),
+    ):
+        for run, outcome in zip(("run-1", "run-2"), outcomes, strict=True):
+            mv.insert(learner, run, outcome)
+    learners, total = _run(mv, completion_statuses=_INACTIVE_IN_ALL)
+    assert (list(_shape(learners)), total) == (["ann", "jo"], 2)
+    # One module: the same learners as in_progress_inactive there.
+    for run in _MODULES:
+        selected = {"courserun_readable_ids": (run,)}
+        assert _run(mv, completion_statuses=_INACTIVE_IN_ALL, **selected) == _run(
+            mv, completion_statuses=_IN_PROGRESS_INACTIVE, **selected
+        )
+
+
+def test_completed_in_all_is_passed_in_every_course_that_has_started(mv):
+    _complete(mv)
+    # gil passed two of the three courses; bob passed one.
+    gil = ("gil", "Gil", "gil@x", True)
+    for run in ("run-1", "run-2"):
+        mv.insert(gil, run, _PASSED)
+    learners, total = _run(mv, completion_statuses=_COMPLETED_IN_ALL)
+    assert (_shape(learners), total) == ({"fay": ["run-1", "run-2", "run-3"]}, 1)
+    # One module: the same learners as Completed there. Every course, as the
+    # dashboard tile links, is the same as none.
+    for run in _MODULES:
+        selected = {"courserun_readable_ids": (run,)}
+        assert _run(mv, completion_statuses=_COMPLETED_IN_ALL, **selected) == _run(
+            mv, completion_statuses=("passed", "certified"), **selected
+        )
+    every_course = tuple(_course(run) for run in _MODULES)
+    assert _run(mv, completion_statuses=_COMPLETED_IN_ALL, course_readable_ids=every_course) == (
+        _run(mv, completion_statuses=_COMPLETED_IN_ALL)
+    )
+
+    modules = f"{settings.learner_records_schema}.{learner_queries.CONTRACT_COURSERUN_MV}"
+
+    def start(course, on):
+        mv.conn.execute(
+            f"UPDATE {modules} SET courserun_start_on = ? WHERE course_readable_id = ?",  # noqa: S608
+            (on, course),
+        )
+
+    def completed():
+        return list(_shape(_run(mv, completion_statuses=_COMPLETED_IN_ALL)[0]))
+
+    # course-3 starts tomorrow, so it doesn't count yet, and gil has passed
+    # every course so far. eve has too, but withheld her outcomes.
+    start("course-3", "2026-09-16T00:00:00")
+    assert completed() == ["fay", "gil"]
+    # Day-grained, as the run ranking is: a run starting later today has started.
+    start("course-3", "2026-09-15T18:00:00")
+    assert completed() == ["fay"]
+    # A course has started when any of its runs has, even one that isn't selected.
+    start("course-3", "2027-01-01T00:00:00")
+    mv.listed("run-3b", "course-3", order=3)
+    assert completed() == ["fay"]
+    learners, _ = _run(mv, completion_statuses=_COMPLETED_IN_ALL, courserun_readable_ids=("run-3",))
+    assert list(_shape(learners)) == ["fay"]
+    # Both narrowings at once bind in order: the course in WHERE, the run in HAVING.
+    both = {"course_readable_ids": ("course-3",), "courserun_readable_ids": ("run-3",)}
+    assert list(_shape(_run(mv, completion_statuses=_COMPLETED_IN_ALL, **both)[0])) == ["fay"]
+    # With no course started, nobody can have finished them all.
+    mv.conn.execute(f"UPDATE {modules} SET courserun_start_on = '2027-01-01T00:00:00'")  # noqa: S608
+    assert _run(mv, completion_statuses=_COMPLETED_IN_ALL) == ([], 0)
 
 
 def test_the_projection_is_exactly_the_row_model(mv):

@@ -79,7 +79,14 @@ _LISTED_COURSE = "course_order_in_program IS NOT NULL AND course_readable_id IS 
 # selected modules, and in any of them.
 NOT_ENROLLED = "not_enrolled"
 NOT_ENROLLED_IN_ANY = "not_enrolled_in_any"
-_MISSING = (NOT_ENROLLED, NOT_ENROLLED_IN_ANY)
+# And for a learner who passed every selected module that has started, and one
+# with an in-progress entry, every one of them quiet (mitodl/hq#14648).
+COMPLETED_IN_ALL = "completed_in_all"
+INACTIVE_IN_ALL = "inactive_in_all"
+# These four read all of a learner's entries at once, so none is a row predicate.
+_PER_LEARNER = (NOT_ENROLLED, NOT_ENROLLED_IN_ANY, COMPLETED_IN_ALL, INACTIVE_IN_ALL)
+# A per-course /learners status: an in-progress entry that needs attention.
+IN_PROGRESS_INACTIVE = "in_progress_inactive"
 
 # needs_attention_since is defined against the UTC date, so ask for that
 # explicitly rather than CURRENT_DATE(), which follows the session timezone.
@@ -241,6 +248,13 @@ class _Records:
     shared: str
     needs_attention: str
 
+    @property
+    def inactive(self) -> str:
+        """An in-progress row that needs attention: the needs-attention rule
+        without its not-started half, for the field, the filter and
+        ``inactive_in_all`` alike (mitodl/hq#14648)."""
+        return f"(completion_status = 'in_progress' AND {self.needs_attention})"
+
 
 def _outcomes_shared() -> str:
     return outcomes_shared_sql(fail_open=settings.consent_fail_open)
@@ -329,13 +343,17 @@ def _predicates(  # noqa: PLR0913 -- keyword-only filters
         # Status values match only rows whose outcomes are shared; `unknown`
         # selects the withheld ones. Otherwise a status filter would reveal the
         # status it is withholding.
-        known = [value for value in completion_statuses if value != "unknown"]
+        known = [
+            value for value in completion_statuses if value not in ("unknown", IN_PROGRESS_INACTIVE)
+        ]
         alternatives = []
         if known:
             alternatives.append(
                 f"({shared} AND completion_status IN ({', '.join(['%s'] * len(known))}))"
             )
             params.extend(known)
+        if IN_PROGRESS_INACTIVE in completion_statuses:
+            alternatives.append(f"({shared} AND {records.inactive})")
         if "unknown" in completion_statuses:
             alternatives.append(f"NOT {shared}")
         predicates.append(f"({' OR '.join(alternatives)})")
@@ -364,6 +382,8 @@ def _projection(records: _Records, columns: tuple[str, ...] = _COLUMNS) -> str:
             # as the filter and the count, so the three cannot disagree about
             # which learners are quiet.
             f"CASE WHEN {shared} THEN {records.needs_attention} END AS needs_attention",
+            # The same expression as the in_progress_inactive filter.
+            f"CASE WHEN {shared} THEN {records.inactive} END AS is_inactive",
         ]
     )
 
@@ -432,6 +452,13 @@ def _any_enrollment(predicates: list[str]) -> str:
     return f"MAX(CASE WHEN {' AND '.join([_ENROLLED, *predicates])} THEN 1 ELSE 0 END)"
 
 
+def _upcoming(today: dt.date) -> str:
+    """Whether the row's run starts after ``today``. Day-grained, so a run
+    starting today has started, and NULL for a run with no start date, which
+    both readers treat as started."""
+    return f"courserun_start_on >= {_date_literal(_as_date(today) + dt.timedelta(days=1))}"
+
+
 def _run_rank(records: _Records, today: dt.date) -> str:
     """The ORDER BY that ranks a learner's runs of one course, best first, so
     ``learners`` keeps the run the learner Overview shows (mitodl/hq#14464).
@@ -449,8 +476,7 @@ def _run_rank(records: _Records, today: dt.date) -> str:
     learner's rows share one decision, so a withheld learner is ranked by
     dates alone.
     """
-    tomorrow = _date_literal(_as_date(today) + dt.timedelta(days=1))
-    upcoming = f"courserun_start_on >= {tomorrow}"
+    upcoming = _upcoming(today)
     tier = (
         f"CASE WHEN {records.shared} AND completion_status = 'certified' THEN 0"
         f" WHEN {upcoming} THEN 2 WHEN courserun_end_on < {_date_literal(today)} THEN 3"
@@ -464,47 +490,63 @@ def _run_rank(records: _Records, today: dt.date) -> str:
     )
 
 
-def _listed_courses(filters: LearnerFilters, *, narrowed: bool) -> tuple[str, tuple[Any, ...]]:
+def _listed_courses(
+    filters: LearnerFilters, *, narrowed: bool, today: dt.date
+) -> tuple[str, tuple[Any, ...]]:
     """The contract's courses the Overview lists, as a select of
     ``listed_course``, and its params. ``narrowed`` keeps only those the module
     filters select, by run or by course; a selected id that isn't on the
-    contract selects none."""
+    contract selects none. ``started`` is 1 for a course with a run on the
+    contract that has started by ``today``, which ``completed_in_all`` reads."""
     table = f"{validate_sql_identifier(settings.learner_records_schema)}.{CONTRACT_COURSERUN_MV}"
     scope = ["sso_organization_id = %s", "contract_id = %s", _LISTED_COURSE]
     params: list[Any] = [filters.organization_id, filters.contract_id]
+    having = ""
     if narrowed:
-        for column, ids in (
-            ("courserun_readable_id", filters.courserun_readable_ids),
-            ("course_readable_id", filters.course_readable_ids),
-        ):
-            if ids:
-                scope.append(f"{column} IN ({', '.join(['%s'] * len(ids))})")
-                params.extend(ids)
+        if filters.course_readable_ids:
+            marks = ", ".join(["%s"] * len(filters.course_readable_ids))
+            scope.append(f"course_readable_id IN ({marks})")
+            params.extend(filters.course_readable_ids)
+        # A run selects its course after grouping, so the course's other runs
+        # still say whether it has started. Qualified because the dbt exposure
+        # check doesn't validate an unqualified column in HAVING.
+        if filters.courserun_readable_ids:
+            marks = ", ".join(["%s"] * len(filters.courserun_readable_ids))
+            having = (
+                " HAVING MAX(CASE WHEN contract_runs.courserun_readable_id"
+                f" IN ({marks}) THEN 1 ELSE 0 END) = 1"
+            )
+            params.extend(filters.courserun_readable_ids)
     select = (
-        "SELECT DISTINCT course_readable_id AS listed_course"  # noqa: S608
-        f" FROM {table} WHERE {' AND '.join(scope)}"
+        "SELECT course_readable_id AS listed_course,"  # noqa: S608
+        f" MAX(CASE WHEN {_upcoming(today)} THEN 0 ELSE 1 END) AS started"
+        f" FROM {table} contract_runs WHERE {' AND '.join(scope)}"
+        f" GROUP BY course_readable_id{having}"
     )
     return select, tuple(params)
 
 
-def _modules(filters: LearnerFilters) -> tuple[str, tuple[Any, ...]]:
-    """The modules ``not_enrolled`` and ``not_enrolled_in_any`` check, as two
-    CTEs to append after ``records``, and their params.
+def _modules(filters: LearnerFilters, today: dt.date) -> tuple[str, tuple[Any, ...]]:
+    """The modules the per-learner statuses check, as two CTEs to append
+    after ``records``, and their params.
 
     ``modules`` is the selected courses, or every course the Learners page
-    has a column for when none is selected. ``modules_total`` counts them.
+    has a column for when none is selected. ``modules_total`` counts them,
+    and the ones that have started.
     """
-    select, params = _listed_courses(filters, narrowed=True)
+    select, params = _listed_courses(filters, narrowed=True, today=today)
     # Renamed so `listed_course` stays unambiguous in `matched`, which joins this.
     ctes = (
-        f", modules AS (SELECT listed_course AS module_id FROM ({select}) selected),"  # noqa: S608
-        " modules_total AS (SELECT COUNT(*) AS module_count FROM modules)"
+        ", modules AS (SELECT listed_course AS module_id, started AS module_started"  # noqa: S608
+        f" FROM ({select}) selected),"
+        " modules_total AS (SELECT COUNT(*) AS module_count,"
+        " COALESCE(SUM(module_started), 0) AS started_count FROM modules)"
     )
     return ctes, params
 
 
 def _learner_match(
-    records: _Records, filters: LearnerFilters, *, missing: bool
+    records: _Records, filters: LearnerFilters, *, modules: bool
 ) -> tuple[str, tuple[Any, ...]]:
     """Which learners ``filters`` select, as a `` HAVING ...`` over each
     learner's rows (or empty), and its params.
@@ -513,11 +555,13 @@ def _learner_match(
     once, as in ``_predicates``. So with several modules selected, a status matches
     a learner who has it in any one of them. ``not_enrolled`` follows the same
     rule: it matches a learner with no entry for at least one of
-    ``_modules``, which ``learners`` joins in when ``missing`` is true.
+    ``_modules``, which ``learners`` joins in when ``modules`` is true.
     ``not_enrolled_in_any`` is its counterpart: no entry for any of them.
     Neither can be a row predicate, since there is no row for the enrollment
-    that's missing. Neither has a needs-attention value either, so
-    ``needs_attention`` leaves them out, as it leaves out withheld rows.
+    that's missing. ``completed_in_all`` and ``inactive_in_all`` read every
+    entry in ``_modules`` too, so they can't either. None of the four has a
+    needs-attention value, so ``needs_attention`` leaves them all out, as it
+    leaves out withheld rows.
     """
     statuses = filters.completion_statuses
     if not (
@@ -529,7 +573,7 @@ def _learner_match(
         return "", ()
     alternatives: list[str] = []
     params: list[Any] = []
-    row_statuses = tuple(status for status in statuses if status not in _MISSING)
+    row_statuses = tuple(status for status in statuses if status not in _PER_LEARNER)
     if row_statuses or not statuses:
         predicates, row_params = _predicates(
             records,
@@ -541,18 +585,38 @@ def _learner_match(
         )
         alternatives.append(f"{_any_enrollment(predicates)} = 1")
         params.extend(row_params)
-    # A row that isn't an entry joins no module, so it adds nothing to either
-    # count.
-    if missing and NOT_ENROLLED in statuses:
+    # A row that isn't an entry joins no module, so it adds nothing to any of
+    # these.
+    if modules and NOT_ENROLLED in statuses:
         # Has fewer of the modules than there are, so nobody when there are none.
         alternatives.append("COUNT(DISTINCT module_id) < MIN(module_count)")
-    if missing and NOT_ENROLLED_IN_ANY in statuses:
+    if modules and NOT_ENROLLED_IN_ANY in statuses:
         # Has none of them. A selection with none on the contract matches nobody,
         # as for not_enrolled, but with none selected, a contract with no listed
         # course has every member here, since none of them has an entry.
         none = "COUNT(DISTINCT module_id) = 0"
         selected = filters.courserun_readable_ids or filters.course_readable_ids
         alternatives.append(f"({none} AND MIN(module_count) > 0)" if selected else none)
+    if modules and COMPLETED_IN_ALL in statuses:
+        # Passed every module that has started, so nobody when none has: a
+        # learner can't finish a course they can't take yet.
+        passed = (
+            f"COUNT(DISTINCT CASE WHEN module_started = 1 AND {records.shared}"
+            " AND completion_status IN ('passed', 'certified') THEN module_id END)"
+        )
+        alternatives.append(f"({passed} = MIN(started_count) AND MIN(started_count) > 0)")
+    if modules and INACTIVE_IN_ALL in statuses:
+        # Quiet in a module's in-progress entry and active in none, so the
+        # learner's not-started and completed modules don't count either way.
+        quiet = _any_enrollment(["module_id IS NOT NULL", records.shared, records.inactive])
+        active = _any_enrollment(
+            [
+                "module_id IS NOT NULL",
+                "completion_status = 'in_progress'",
+                f"NOT {records.needs_attention}",
+            ]
+        )
+        alternatives.append(f"({quiet} = 1 AND {active} = 0)")
     return f" HAVING {' OR '.join(alternatives) or 'FALSE'}", tuple(params)
 
 
@@ -581,8 +645,8 @@ def learners(filters: LearnerFilters, today: dt.date) -> ProgressQuery:
     page of learners, and the final select joins that page back to the
     unfiltered ``records``, so a matched learner's other entries come back
     too. The count counts ``matched``, so ``total_count`` counts exactly the
-    learners the pages walk through. For ``not_enrolled`` and
-    ``not_enrolled_in_any``, ``matched`` also
+    learners the pages walk through. For the statuses in ``_PER_LEARNER``,
+    ``matched`` also
     left-joins each row to ``_modules`` and cross-joins their one-row total.
     ``modules`` holds each course once, so neither join repeats a row.
 
@@ -610,7 +674,7 @@ def learners(filters: LearnerFilters, today: dt.date) -> ProgressQuery:
         today=today,
         view=MEMBER_MV,
     )
-    listed, listed_params = _listed_courses(filters, narrowed=False)
+    listed, listed_params = _listed_courses(filters, narrowed=False, today=today)
     # Every `runs` column read below, named rather than `*`, so the dbt
     # exposure check can follow each one to the view.
     carried = (
@@ -633,18 +697,18 @@ def learners(filters: LearnerFilters, today: dt.date) -> ProgressQuery:
         records, search=filters.search, completion_statuses=(), needs_attention=None
     )
     where = _where(predicates)
-    missing = filters.needs_attention is None and any(
-        status in _MISSING for status in filters.completion_statuses
+    per_learner = filters.needs_attention is None and any(
+        status in _PER_LEARNER for status in filters.completion_statuses
     )
     modules, joins = "", ""
     modules_params: tuple[Any, ...] = ()
-    if missing:
-        modules, modules_params = _modules(filters)
+    if per_learner:
+        modules, modules_params = _modules(filters, today)
         joins = (
             " LEFT JOIN modules ON records.listed_course = modules.module_id"
             " CROSS JOIN modules_total"
         )
-    having, having_params = _learner_match(records, filters, missing=missing)
+    having, having_params = _learner_match(records, filters, modules=per_learner)
     matched = (
         "SELECT learner_id AS page_learner_id, MIN(full_name) AS page_full_name,"  # noqa: S608
         f" MIN(email) AS page_email, {_any_enrollment([f'NOT {records.shared}'])} AS withheld"
