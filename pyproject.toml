@@ -1,6 +1,6 @@
 [project]
 name = "ol-analytics-api"
-version = "2026.12.3.1"
+version = "2026.12.22.2"
 description = "Read-only FastAPI service serving aggregated B2B site-license analytics to MIT Learn from StarRocks materialized views."
 requires-python = ">=3.12"
 dependencies = [
@@ -13,7 +13,7 @@ dependencies = [
     "certifi>=2026.10.19",
     "hvac>=2.3",
     "structlog>=24.0.0",
-    "sentry-sdk[fastapi]>=2.0",
+    "sentry-sdk>=3.1",
     "opentelemetry-api>=1.31.0",
     "opentelemetry-sdk>=1.31.0",
     "opentelemetry-exporter-otlp-proto-http>=1.31.0",
@@ -79,7 +79,7 @@ mitol-drf-lint = "0d"
 prek = "0d"
 
 [dependency-groups]
-prek = ["prek==0.5.7"]
+prek = ["prek==0.6.1"]
 # scriv sits in its own group so the release task can install it without the
 # rest of the dev toolchain (see pre_commit_hooks under [tool.bumpversion]).
 release = [
@@ -167,7 +167,7 @@ md_header_level = "2"
 entry_title_template = "{{ version }} ({{ date.strftime('%Y-%m-%d') }})"
 
 [tool.bumpversion]
-current_version = "2026.12.3.1"
+current_version = "2026.12.22.2"
 commit = false
 tag = false
 parse = "(?P<release>(?:[1-9][0-9]{3})\\.(?:1[0-2]|[1-9])\\.(?:3[0-1]|[12][0-9]|[1-9]))\\.(?P<build>\\d+)"

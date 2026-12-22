@@ -61,7 +61,7 @@ LearnerIds = Annotated[
     list[uuid.UUID],
     Query(
         max_length=settings.max_learner_ids,
-        description="Repeat for several.",
+        description="Learner ID to filter on. Repeat the parameter for several.",
         default_factory=list,
     ),
 ]
@@ -108,7 +108,7 @@ UpdatedBefore = Annotated[
     ),
 ]
 IncludeInactive = Annotated[
-    bool, Query(description="Include deactivated enrollments (unenrolled, refunded, transferred).")
+    bool, Query(description="Include deactivated enrollments: unenrolled, refunded or transferred.")
 ]
 
 
@@ -304,7 +304,7 @@ async def list_courses(  # noqa: PLR0913
     ] = None,
     courserun_starts_before: Annotated[
         dt.datetime | None,
-        Query(description="Return only course runs starting strictly before this instant."),
+        Query(description="Return only course runs that start strictly before this instant."),
     ] = None,
 ) -> LearnerRecordsResponse[Any]:
     filters = queries.RecordFilters(

@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import logging
 import re
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import sentry_sdk
 from sentry_sdk.integrations.fastapi import FastApiIntegration
@@ -15,23 +15,63 @@ from sentry_sdk.integrations.logging import LoggingIntegration
 from sentry_sdk.integrations.starlette import StarletteIntegration
 from sentry_sdk.types import Event, Hint
 
+if TYPE_CHECKING:
+    # Only declared for type checkers.
+    from sentry_sdk._types import DataCollectionUserOptions, KeyValueCollectionBehaviour
+
 log = logging.getLogger(__name__)
 
 # These occur when a shutdown is happening (usually caused by a SIGTERM) —
 # expected, not worth reporting to Sentry.
 _SHUTDOWN_ERRORS = (SystemExit,)
 
+# This service serves aggregated-only analytics, so keep request, user and query
+# data out of Sentry.  The SDK collects all of it unless told otherwise.
+_DENYLIST: KeyValueCollectionBehaviour = {
+    "mode": "denylist",
+    # "search" matches learners by email or name, "learner_id" names one, and
+    # "user_global_id" is sent to MITx Online.  "userinfo" is the gateway's identity
+    # header; its token headers match the SDK's built-in "token".  The rest cover
+    # client addresses and proxy headers.
+    "terms": [
+        "search",
+        "learner_id",
+        "user_global_id",
+        "userinfo",
+        "forwarded",
+        "-ip",
+        "remote-",
+        "via",
+        "-user",
+    ],
+}
+_DATA_COLLECTION: DataCollectionUserOptions = {
+    "user_info": False,
+    "http_bodies": [],
+    "database_query_data": False,
+    "http_headers": {"request": _DENYLIST},
+    "cookies": {"mode": "off"},
+    "url_query_params": _DENYLIST,
+    # Frame locals include the ASGI scope and request objects, whose raw headers
+    # carry credentials that no filter reaches.
+    "stack_frame_variables": False,
+}
+
 
 # Postgres appends a DETAIL line to constraint violations that echoes the whole
 # offending row verbatim.  psycopg puts it in str(exc), so it ships inside the
-# exception value, where no SDK privacy setting reaches it: send_default_pii
-# governs user/cookie/header capture and max_request_body_size governs request
-# bodies, and neither touches exception text.
+# exception value, where no SDK privacy setting reaches it: data_collection
+# governs request and user capture and none of it touches exception text.
 #
 # The newline is matched both raw and as a literal backslash-n: the SDK repr()s
 # frame locals and non-string logging params during serialization, so there the
 # DETAIL line arrives as "...constraint\\nDETAIL: ..." inside a repr string.
 _PG_DETAIL_RE = re.compile(r"(\n|\\n)DETAIL:.*", re.DOTALL)
+
+
+# The caller's ID, which the MITx Online manager check sends as a query
+# parameter.  httpx puts the URL in its log line and in status error messages.
+_USER_ID_RE = re.compile(r"(user_global_id=)[^&\s'\"]+")
 
 
 def _scrub_pg_detail(text: str) -> str:
@@ -49,10 +89,9 @@ def _scrub_pg_details(event: Event) -> Event:
     The row echo reaches Sentry through more fields than the exception value:
     LoggingIntegration puts the log message in a breadcrumb
     (BreadcrumbHandler._breadcrumb_from_record), logger.error("...: %s", exc)
-    puts it in logentry.params (EventHandler._emit), and captured stack-frame
-    locals carry it in frame vars because include_local_variables defaults to
-    True (serialize_frame).  Walking the whole event covers those without
-    enumerating them, and does not go stale when the SDK adds another.
+    puts it in logentry.params (EventHandler._emit).  Walking the whole event
+    covers those without enumerating them, and does not go stale when the SDK
+    adds another.
 
     Safe to walk naively because Client._prepare_event serializes the event
     before calling before_send, so every leaf here is already a JSON
@@ -64,7 +103,7 @@ def _scrub_pg_details(event: Event) -> Event:
 def _scrub_node(node: Any) -> Any:  # noqa: ANN401 -- walks arbitrary JSON
     """Recurse through the serialized event, rewriting strings in place."""
     if isinstance(node, str):
-        return _scrub_pg_detail(node)
+        return _USER_ID_RE.sub(r"\1[Filtered]", _scrub_pg_detail(node))
     if isinstance(node, dict):
         for key, value in node.items():
             node[key] = _scrub_node(value)
@@ -105,29 +144,21 @@ def init_sentry(  # noqa: PLR0913 -- matches the org's established init_sentry()
         environment=environment,
         release=version,
         before_send=_before_send,
-        # Request bodies are NOT gated on send_default_pii: the Starlette and
-        # FastAPI integrations set request.data unconditionally
-        # (StarletteRequestExtractor.extract_request_info) and this is the only
-        # control (request_body_within_bounds).  extract_request_info attaches
-        # no body when the content-length header is absent, and applies the
-        # bound to the declared value otherwise.  Left unset it defaults to
-        # "medium", i.e. 10,000-byte bodies.  Set explicitly so the choice is
-        # findable here rather than in a dependency's defaults.  Every route
-        # this service registers is a GET.
-        max_request_body_size="small",
-        # This service serves aggregated-only analytics (no individual
-        # learner PII) — default to not sending request/user PII to Sentry.
-        send_default_pii=False,
+        data_collection=_DATA_COLLECTION,
         traces_sample_rate=traces_sample_rate,
-        profiles_sample_rate=profiles_sample_rate,
+        # Profile while a sampled span is running, in this share of processes.
+        profile_session_sample_rate=profiles_sample_rate,
+        profile_lifecycle="trace",
         integrations=[
             StarletteIntegration(),
             FastApiIntegration(),
-            # LoggingIntegration has two independent thresholds: `level`
-            # (breadcrumb capture, kept at the library default of INFO so
-            # events have useful context leading up to them) and
-            # `event_level` (creates a Sentry issue) — SENTRY_LOG_LEVEL
-            # is meant to control the latter, not the former.
-            LoggingIntegration(event_level=getattr(logging, log_level.upper(), logging.ERROR)),
+            # SENTRY_LOG_LEVEL sets `event_level` (creates a Sentry issue);
+            # breadcrumbs stay at the library default of INFO.  `level=None`
+            # keeps log records from shipping as Sentry Logs, which would
+            # bypass before_send's scrubbing.
+            LoggingIntegration(
+                level=None,
+                event_level=getattr(logging, log_level.upper(), logging.ERROR),
+            ),
         ],
     )
