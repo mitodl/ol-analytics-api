@@ -18,6 +18,7 @@ from __future__ import annotations
 import importlib.metadata
 import logging
 import os
+from urllib.parse import parse_qsl, urlencode
 
 from fastapi import FastAPI
 from fastapi.telemetry import TelemetryConfig
@@ -28,11 +29,19 @@ from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
 from opentelemetry.propagate import set_global_textmap
 from opentelemetry.propagators.composite import CompositePropagator
 from opentelemetry.sdk.resources import Resource
-from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
 from opentelemetry.sdk.trace.export import BatchSpanProcessor, ConsoleSpanExporter
 from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
+from opentelemetry.util.http import PARAMS_TO_REDACT
+from starlette.types import Scope
 
 log = logging.getLogger(__name__)
+
+# Query parameters that identify a person: "search" matches learners by email or
+# name, "learner_id" names one, and "user_global_id" is the caller, sent to MITx
+# Online. The instrumentors redact the names in PARAMS_TO_REDACT from span URLs.
+_IDENTIFYING_PARAMS = ("search", "learner_id", "user_global_id")
+PARAMS_TO_REDACT.extend(_IDENTIFYING_PARAMS)
 
 _configured = False
 _instrumented = False
@@ -212,6 +221,27 @@ def configure_opentelemetry(
     return provider
 
 
+def _redact_server_query(span: trace.Span, scope: Scope) -> None:
+    """Rewrite a server span's query from the raw query string.
+
+    The ASGI instrumentor percent-decodes the query before redacting it, so part
+    of a value containing "#" or "&" survives, and it does not redact
+    "url.query" (emitted under OTEL_SEMCONV_STABILITY_OPT_IN) at all.
+    """
+    if not isinstance(span, ReadableSpan) or not scope.get("query_string"):
+        return
+    pairs = parse_qsl(scope["query_string"].decode("latin-1"), keep_blank_values=True)
+    query = urlencode(
+        [(name, "REDACTED" if name in PARAMS_TO_REDACT else value) for name, value in pairs]
+    )
+    attributes = span.attributes or {}
+    if "url.query" in attributes:
+        span.set_attribute("url.query", query)
+    if "http.url" in attributes:
+        base = str(attributes["http.url"]).partition("?")[0]
+        span.set_attribute("http.url", f"{base}?{query}")
+
+
 def instrument_fastapi_app(app: FastAPI) -> None:
     """Instrument one FastAPI instance, bypassing the module-attribute patch.
 
@@ -232,7 +262,7 @@ def instrument_fastapi_app(app: FastAPI) -> None:
     """
     if not _tracing_enabled:
         return
-    FastAPIInstrumentor.instrument_app(app)
+    FastAPIInstrumentor.instrument_app(app, server_request_hook=_redact_server_query)
 
 
 def reset_configuration() -> None:
