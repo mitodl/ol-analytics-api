@@ -39,9 +39,9 @@ paths:
             type: string
             format: uuid
           maxItems: 100
-          description: Repeat for several.
+          description: Learner ID to filter on. Repeat the parameter for several.
           title: Learner Id
-        description: Repeat for several.
+        description: Learner ID to filter on. Repeat the parameter for several.
       - name: updated_since
         in: query
         required: false
@@ -151,9 +151,9 @@ paths:
             type: string
             format: uuid
           maxItems: 100
-          description: Repeat for several.
+          description: Learner ID to filter on. Repeat the parameter for several.
           title: Learner Id
-        description: Repeat for several.
+        description: Learner ID to filter on. Repeat the parameter for several.
       - name: completion_status
         in: query
         required: false
