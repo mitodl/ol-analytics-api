@@ -4,6 +4,7 @@ import functools
 import json
 import logging
 
+import httpx
 import pytest
 import sentry_sdk
 from fastapi import FastAPI
@@ -37,8 +38,10 @@ class FakeTransport(Transport):
     def __init__(self):
         super().__init__()
         self.events = []
+        self.envelopes = []
 
     def capture_envelope(self, envelope):
+        self.envelopes.extend(item.payload.get_bytes().decode() for item in envelope.items)
         self.events.extend(item.payload.json for item in envelope.items if item.type == "event")
 
 
@@ -233,3 +236,37 @@ def test_init_sentry_does_not_send_credential_headers(monkeypatch):
     assert transport.events
     sent = json.dumps(transport.events)
     assert [value for value in headers.values() if value in sent] == []
+
+
+def test_init_sentry_does_not_send_the_caller_id(monkeypatch, caplog):
+    """httpx logs the manager check URL and repeats it in status errors."""
+    caplog.set_level(logging.INFO, logger="httpx")
+    transport = FakeTransport()
+    monkeypatch.setattr(sentry_sdk, "init", functools.partial(sentry_sdk.init, transport=transport))
+    init_sentry(
+        dsn="https://k@o0.ingest.sentry.io/0",
+        environment="test",
+        version="test",
+        log_level="ERROR",
+        traces_sample_rate=1.0,
+        profiles_sample_rate=0.0,
+    )
+    caller_id = "caller-id"
+    upstream = httpx.MockTransport(lambda _: httpx.Response(500))
+
+    try:
+        with sentry_sdk.start_transaction(name="manager-check"):
+            try:
+                with httpx.Client(transport=upstream) as client:
+                    client.get(
+                        "https://mitxonline.invalid/check/", params={"user_global_id": caller_id}
+                    ).raise_for_status()
+            except httpx.HTTPStatusError as exc:
+                sentry_sdk.capture_exception(exc)
+        sentry_sdk.flush()
+    finally:
+        sentry_sdk.get_global_scope().set_client(None)
+
+    sent = "".join(transport.envelopes)
+    assert "user_global_id=[Filtered]" in sent
+    assert caller_id not in sent
