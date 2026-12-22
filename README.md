@@ -205,8 +205,10 @@ trace pipeline, and K8s probe contract:
   Alloy scrapes as logs — same as the Django services.
 - **Errors** — Sentry, via `core/observability/sentry.py`. Initialized
   first, before logging/OTel, so it can capture setup-time errors too (same
-  ordering as mitxonline/learn-ai's `settings.py`). `send_default_pii=False`
-  by default, matching this service's aggregated-only-no-PII posture.
+  ordering as mitxonline/learn-ai's `settings.py`). `data_collection` leaves
+  out user info, request bodies, cookies, database query data and stack frame
+  variables, and filters identifying headers and query parameters, matching
+  this service's aggregated-only-no-PII posture.
 - **K8s health checks** — `/health/{startup,readiness,liveness}/`, matching
   `ol-infrastructure`'s shared `OLApplicationK8s` component's probe paths
   exactly (see `k8s/deployment.yaml`). Liveness never checks dependencies

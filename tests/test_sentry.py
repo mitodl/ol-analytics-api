@@ -39,10 +39,10 @@ class FakeTransport(Transport):
         super().__init__()
         self.events = []
         self.envelopes = []
-        self.types = set()
+        self.types = []
 
     def capture_envelope(self, envelope):
-        self.types.update(item.type for item in envelope.items)
+        self.types.extend(item.type for item in envelope.items)
         self.envelopes.extend(item.payload.get_bytes().decode() for item in envelope.items)
         self.events.extend(item.payload.json for item in envelope.items if item.type == "event")
 
@@ -240,12 +240,16 @@ def test_init_sentry_keeps_request_and_user_data_out(monkeypatch):
     for frame in frames:
         for key in ("pre_context", "context_line", "post_context"):
             frame.pop(key, None)
-    spans = [envelope for envelope in transport.envelopes if '"trace_id"' in envelope]
+    # Error events carry a trace_id too, so pick spans out by item type.
+    spans = [
+        payload
+        for item_type, payload in zip(transport.types, transport.envelopes, strict=True)
+        if item_type == "span"
+    ]
+    assert transport.events
     assert spans
     assert "log" not in transport.types
-    sent = json.dumps(transport.events) + "".join(
-        envelope for envelope in spans if '"exception"' not in envelope
-    )
+    sent = json.dumps(transport.events) + "".join(spans)
     for secret in ("do-not-send-cookie", "203.0.113.9", "learner%40example.invalid"):
         assert secret not in sent
 
