@@ -1147,7 +1147,7 @@ wheels = [
 
 [[package]]
 name = "ol-analytics-api"
-version = "2026.12.22.1"
+version = "2026.12.22.2"
 source = { editable = "." }
 dependencies = [
     { name = "aiomysql" },
