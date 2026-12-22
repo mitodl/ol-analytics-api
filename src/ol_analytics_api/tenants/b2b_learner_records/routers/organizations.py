@@ -304,7 +304,7 @@ async def list_courses(  # noqa: PLR0913
     ] = None,
     courserun_starts_before: Annotated[
         dt.datetime | None,
-        Query(description="Return only course runs starting strictly before this instant."),
+        Query(description="Return only course runs that start strictly before this instant."),
     ] = None,
 ) -> LearnerRecordsResponse[Any]:
     filters = queries.RecordFilters(
