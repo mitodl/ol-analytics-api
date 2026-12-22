@@ -1,10 +1,13 @@
 """Tests for Sentry event scrubbing."""
 
+import functools
 import json
 import logging
 
 import pytest
 import sentry_sdk
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 from sentry_sdk.integrations.logging import LoggingIntegration
 from sentry_sdk.transport import Transport
 
@@ -12,6 +15,7 @@ from ol_analytics_api.core.observability.sentry import (
     _before_send,
     _scrub_pg_detail,
     _scrub_pg_details,
+    init_sentry,
 )
 
 # A real MITXONLINE-6PK exception value, with the learner identifiers replaced.
@@ -188,3 +192,44 @@ def test_real_sdk_scrubs_params_and_local_variables(sentry_transport):
     assert len(sentry_transport.events) == 2
     for event in sentry_transport.events:
         assert "learner@example.invalid" not in json.dumps(event)
+
+
+def test_init_sentry_does_not_send_credential_headers(monkeypatch):
+    """Frame locals hold the raw ASGI scope, so they must not be captured."""
+    transport = FakeTransport()
+    monkeypatch.setattr(sentry_sdk, "init", functools.partial(sentry_sdk.init, transport=transport))
+    init_sentry(
+        dsn="https://k@o0.ingest.sentry.io/0",
+        environment="test",
+        version="test",
+        log_level="ERROR",
+        traces_sample_rate=0.0,
+        profiles_sample_rate=0.0,
+    )
+    app = FastAPI()
+
+    @app.get("/boom")
+    def boom():
+        msg = "boom"
+        raise RuntimeError(msg)
+
+    headers = {
+        name: f"sent-{name}"
+        for name in (
+            "Authorization",
+            "Cookie",
+            "X-Userinfo",
+            "X-Access-Token",
+            "X-ID-Token",
+            "X-Forwarded-For",
+        )
+    }
+    try:
+        TestClient(app, raise_server_exceptions=False).get("/boom", headers=headers)
+        sentry_sdk.flush()
+    finally:
+        sentry_sdk.get_global_scope().set_client(None)
+
+    assert transport.events
+    sent = json.dumps(transport.events)
+    assert [value for value in headers.values() if value in sent] == []

@@ -13,6 +13,7 @@ import sentry_sdk
 from sentry_sdk.integrations.fastapi import FastApiIntegration
 from sentry_sdk.integrations.logging import LoggingIntegration
 from sentry_sdk.integrations.starlette import StarletteIntegration
+from sentry_sdk.scrubber import DEFAULT_DENYLIST, EventScrubber
 from sentry_sdk.types import Event, Hint
 
 log = logging.getLogger(__name__)
@@ -20,6 +21,9 @@ log = logging.getLogger(__name__)
 # These occur when a shutdown is happening (usually caused by a SIGTERM) —
 # expected, not worth reporting to Sentry.
 _SHUTDOWN_ERRORS = (SystemExit,)
+
+# Gateway headers carrying identity or tokens, which the SDK's own list misses.
+_CREDENTIAL_HEADERS = ["x-userinfo", "x-access-token", "x-id-token", "x-raw-id-token"]
 
 
 # Postgres appends a DETAIL line to constraint violations that echoes the whole
@@ -118,6 +122,10 @@ def init_sentry(  # noqa: PLR0913 -- matches the org's established init_sentry()
         # This service serves aggregated-only analytics (no individual
         # learner PII) — default to not sending request/user PII to Sentry.
         send_default_pii=False,
+        # Frame locals include the ASGI scope and request objects, whose raw
+        # headers carry credentials that no scrubber reaches.
+        include_local_variables=False,
+        event_scrubber=EventScrubber(denylist=[*DEFAULT_DENYLIST, *_CREDENTIAL_HEADERS]),
         traces_sample_rate=traces_sample_rate,
         profiles_sample_rate=profiles_sample_rate,
         integrations=[
