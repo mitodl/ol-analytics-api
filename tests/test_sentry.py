@@ -39,8 +39,10 @@ class FakeTransport(Transport):
         super().__init__()
         self.events = []
         self.envelopes = []
+        self.types = set()
 
     def capture_envelope(self, envelope):
+        self.types.update(item.type for item in envelope.items)
         self.envelopes.extend(item.payload.get_bytes().decode() for item in envelope.items)
         self.events.extend(item.payload.json for item in envelope.items if item.type == "event")
 
@@ -54,7 +56,7 @@ def sentry_transport():
         transport=transport,
         before_send=_before_send,
         default_integrations=False,
-        integrations=[LoggingIntegration(level=logging.INFO, event_level=logging.ERROR)],
+        integrations=[LoggingIntegration(level=None, event_level=logging.ERROR)],
     )
     yield transport
     sentry_sdk.get_global_scope().set_client(None)
@@ -197,6 +199,57 @@ def test_real_sdk_scrubs_params_and_local_variables(sentry_transport):
         assert "learner@example.invalid" not in json.dumps(event)
 
 
+def test_init_sentry_keeps_request_and_user_data_out(monkeypatch):
+    """Errors, spans and logs all leave through the configured data collection."""
+    transport = FakeTransport()
+    monkeypatch.setattr(sentry_sdk, "init", functools.partial(sentry_sdk.init, transport=transport))
+    init_sentry(
+        dsn="https://k@o0.ingest.sentry.io/0",
+        environment="test",
+        version="test",
+        log_level="ERROR",
+        traces_sample_rate=1.0,
+        profiles_sample_rate=0.0,
+    )
+    app = FastAPI()
+
+    @app.get("/boom")
+    def boom():
+        logging.getLogger("x").warning("searching")
+        msg = "boom"
+        raise RuntimeError(msg)
+
+    try:
+        TestClient(app, raise_server_exceptions=False).get(
+            "/boom?search=learner%40example.invalid",
+            headers={"Cookie": "session=do-not-send-cookie", "X-Forwarded-For": "203.0.113.9"},
+        )
+        sentry_sdk.flush()
+    finally:
+        sentry_sdk.get_global_scope().set_client(None)
+
+    frames = [
+        frame
+        for event in transport.events
+        for value in event.get("exception", {}).get("values", [])
+        for frame in value["stacktrace"]["frames"]
+    ]
+    assert not any("vars" in frame for frame in frames)
+
+    # Source context quotes this test's own literals.
+    for frame in frames:
+        for key in ("pre_context", "context_line", "post_context"):
+            frame.pop(key, None)
+    spans = [envelope for envelope in transport.envelopes if '"trace_id"' in envelope]
+    assert spans
+    assert "log" not in transport.types
+    sent = json.dumps(transport.events) + "".join(
+        envelope for envelope in spans if '"exception"' not in envelope
+    )
+    for secret in ("do-not-send-cookie", "203.0.113.9", "learner%40example.invalid"):
+        assert secret not in sent
+
+
 def test_init_sentry_does_not_send_credential_headers(monkeypatch):
     """Frame locals hold the raw ASGI scope, so they must not be captured."""
     transport = FakeTransport()
@@ -228,7 +281,10 @@ def test_init_sentry_does_not_send_credential_headers(monkeypatch):
         )
     }
     try:
-        TestClient(app, raise_server_exceptions=False).get("/boom", headers=headers)
+        # A cookie with an innocuous name, which a name-based filter would keep.
+        TestClient(app, raise_server_exceptions=False).get(
+            "/boom", headers=headers | {"Cookie": f"theme={headers['Cookie']}"}
+        )
         sentry_sdk.flush()
     finally:
         sentry_sdk.get_global_scope().set_client(None)
@@ -255,7 +311,7 @@ def test_init_sentry_does_not_send_the_caller_id(monkeypatch, caplog):
     upstream = httpx.MockTransport(lambda _: httpx.Response(500))
 
     try:
-        with sentry_sdk.start_transaction(name="manager-check"):
+        with sentry_sdk.start_span(name="manager-check"):
             try:
                 with httpx.Client(transport=upstream) as client:
                     client.get(
