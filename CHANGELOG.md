@@ -6,6 +6,13 @@ the switch to scriv were reconstructed from the git history.
 
 <!-- scriv-insert-here -->
 
+<a id='changelog-2026.12.22.1'></a>
+## 2026.12.22.1 (2026-12-22)
+
+### Changed
+
+- `b2b_learner_records`: the `learner_id` query parameter's description says what it filters on.
+
 <a id='changelog-2026.12.3.1'></a>
 ## 2026.12.3.1 (2026-12-03)
 
