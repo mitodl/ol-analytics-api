@@ -295,9 +295,9 @@ paths:
           - type: string
             format: date-time
           - type: 'null'
-          description: Return only course runs starting strictly before this instant.
+          description: Return only course runs that start strictly before this instant.
           title: Courserun Starts Before
-        description: Return only course runs starting strictly before this instant.
+        description: Return only course runs that start strictly before this instant.
       - name: limit
         in: query
         required: false
