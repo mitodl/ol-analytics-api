@@ -61,7 +61,7 @@ LearnerIds = Annotated[
     list[uuid.UUID],
     Query(
         max_length=settings.max_learner_ids,
-        description="Repeat for several.",
+        description="Learner ID to filter on. Repeat the parameter for several.",
         default_factory=list,
     ),
 ]
@@ -108,7 +108,7 @@ UpdatedBefore = Annotated[
     ),
 ]
 IncludeInactive = Annotated[
-    bool, Query(description="Include deactivated enrollments (unenrolled, refunded, transferred).")
+    bool, Query(description="Include deactivated enrollments: unenrolled, refunded or transferred.")
 ]
 
 

@@ -39,9 +39,9 @@ paths:
             type: string
             format: uuid
           maxItems: 100
-          description: Repeat for several.
+          description: Learner ID to filter on. Repeat the parameter for several.
           title: Learner Id
-        description: Repeat for several.
+        description: Learner ID to filter on. Repeat the parameter for several.
       - name: updated_since
         in: query
         required: false
@@ -75,10 +75,10 @@ paths:
         required: false
         schema:
           type: boolean
-          description: Include deactivated enrollments (unenrolled, refunded, transferred).
+          description: 'Include deactivated enrollments: unenrolled, refunded or transferred.'
           default: false
           title: Include Inactive
-        description: Include deactivated enrollments (unenrolled, refunded, transferred).
+        description: 'Include deactivated enrollments: unenrolled, refunded or transferred.'
       - name: limit
         in: query
         required: false
@@ -151,9 +151,9 @@ paths:
             type: string
             format: uuid
           maxItems: 100
-          description: Repeat for several.
+          description: Learner ID to filter on. Repeat the parameter for several.
           title: Learner Id
-        description: Repeat for several.
+        description: Learner ID to filter on. Repeat the parameter for several.
       - name: completion_status
         in: query
         required: false
@@ -195,10 +195,10 @@ paths:
         required: false
         schema:
           type: boolean
-          description: Include deactivated enrollments (unenrolled, refunded, transferred).
+          description: 'Include deactivated enrollments: unenrolled, refunded or transferred.'
           default: false
           title: Include Inactive
-        description: Include deactivated enrollments (unenrolled, refunded, transferred).
+        description: 'Include deactivated enrollments: unenrolled, refunded or transferred.'
       - name: limit
         in: query
         required: false
