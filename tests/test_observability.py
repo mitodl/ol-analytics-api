@@ -1,6 +1,16 @@
+import functools
 from unittest.mock import MagicMock, patch
 
+import httpx
+import pytest
 from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from opentelemetry.instrumentation._semconv import _OpenTelemetrySemanticConventionStability
+from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
+from opentelemetry.instrumentation.httpx import SyncOpenTelemetryTransport
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 from ol_analytics_api.core.observability import logging as obs_logging
 from ol_analytics_api.core.observability import telemetry
@@ -303,3 +313,52 @@ def test_before_send_passes_through_other_errors():
 def test_before_send_passes_through_when_no_exc_info():
     event = {"event_id": "abc"}
     assert _before_send(event, {}) is event
+
+
+def _span_attribute_values(exporter):
+    return [str(v) for span in exporter.get_finished_spans() for v in span.attributes.values()]
+
+
+def _memory_provider():
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    return provider, exporter
+
+
+@pytest.mark.parametrize("semconv", ["", "http/dup"])
+def test_server_spans_do_not_record_identifying_query_values(monkeypatch, semconv):
+    provider, exporter = _memory_provider()
+    monkeypatch.setenv("OTEL_SEMCONV_STABILITY_OPT_IN", semconv)
+    monkeypatch.setattr(_OpenTelemetrySemanticConventionStability, "_initialized", False)
+    monkeypatch.setattr(telemetry, "_tracing_enabled", True)
+    monkeypatch.setattr(
+        FastAPIInstrumentor,
+        "instrument_app",
+        functools.partial(FastAPIInstrumentor.instrument_app, tracer_provider=provider),
+    )
+    app = FastAPI(telemetry=telemetry.NATIVE_TELEMETRY_DISABLED)
+    app.get("/learners")(lambda: None)
+    telemetry.instrument_fastapi_app(app)
+
+    TestClient(app).get(
+        "/learners?search=secret-a%23secret-b%26secret-c&learner_id=secret-d"
+        "&learner_id=secret-e&page=2"
+    )
+
+    values = _span_attribute_values(exporter)
+    assert [v for v in values if "secret-" in v] == []
+    assert any("page=2" in v and "search=REDACTED" in v for v in values)
+
+
+def test_client_spans_do_not_record_the_caller_id():
+    provider, exporter = _memory_provider()
+    transport = SyncOpenTelemetryTransport(
+        httpx.MockTransport(lambda _: httpx.Response(200)), tracer_provider=provider
+    )
+    with httpx.Client(transport=transport) as client:
+        client.get("https://mitxonline.invalid/check/", params={"user_global_id": "secret-id"})
+
+    values = _span_attribute_values(exporter)
+    assert [v for v in values if "secret-" in v] == []
+    assert any("user_global_id=REDACTED" in v for v in values)
