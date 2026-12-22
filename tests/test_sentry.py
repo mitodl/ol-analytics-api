@@ -1,10 +1,14 @@
 """Tests for Sentry event scrubbing."""
 
+import functools
 import json
 import logging
 
+import httpx
 import pytest
 import sentry_sdk
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 from sentry_sdk.integrations.logging import LoggingIntegration
 from sentry_sdk.transport import Transport
 
@@ -12,6 +16,7 @@ from ol_analytics_api.core.observability.sentry import (
     _before_send,
     _scrub_pg_detail,
     _scrub_pg_details,
+    init_sentry,
 )
 
 # A real MITXONLINE-6PK exception value, with the learner identifiers replaced.
@@ -33,8 +38,10 @@ class FakeTransport(Transport):
     def __init__(self):
         super().__init__()
         self.events = []
+        self.envelopes = []
 
     def capture_envelope(self, envelope):
+        self.envelopes.extend(item.payload.get_bytes().decode() for item in envelope.items)
         self.events.extend(item.payload.json for item in envelope.items if item.type == "event")
 
 
@@ -188,3 +195,78 @@ def test_real_sdk_scrubs_params_and_local_variables(sentry_transport):
     assert len(sentry_transport.events) == 2
     for event in sentry_transport.events:
         assert "learner@example.invalid" not in json.dumps(event)
+
+
+def test_init_sentry_does_not_send_credential_headers(monkeypatch):
+    """Frame locals hold the raw ASGI scope, so they must not be captured."""
+    transport = FakeTransport()
+    monkeypatch.setattr(sentry_sdk, "init", functools.partial(sentry_sdk.init, transport=transport))
+    init_sentry(
+        dsn="https://k@o0.ingest.sentry.io/0",
+        environment="test",
+        version="test",
+        log_level="ERROR",
+        traces_sample_rate=0.0,
+        profiles_sample_rate=0.0,
+    )
+    app = FastAPI()
+
+    @app.get("/boom")
+    def boom():
+        msg = "boom"
+        raise RuntimeError(msg)
+
+    headers = {
+        name: f"sent-{name}"
+        for name in (
+            "Authorization",
+            "Cookie",
+            "X-Userinfo",
+            "X-Access-Token",
+            "X-ID-Token",
+            "X-Forwarded-For",
+        )
+    }
+    try:
+        TestClient(app, raise_server_exceptions=False).get("/boom", headers=headers)
+        sentry_sdk.flush()
+    finally:
+        sentry_sdk.get_global_scope().set_client(None)
+
+    assert transport.events
+    sent = json.dumps(transport.events)
+    assert [value for value in headers.values() if value in sent] == []
+
+
+def test_init_sentry_does_not_send_the_caller_id(monkeypatch, caplog):
+    """httpx logs the manager check URL and repeats it in status errors."""
+    caplog.set_level(logging.INFO, logger="httpx")
+    transport = FakeTransport()
+    monkeypatch.setattr(sentry_sdk, "init", functools.partial(sentry_sdk.init, transport=transport))
+    init_sentry(
+        dsn="https://k@o0.ingest.sentry.io/0",
+        environment="test",
+        version="test",
+        log_level="ERROR",
+        traces_sample_rate=1.0,
+        profiles_sample_rate=0.0,
+    )
+    caller_id = "caller-id"
+    upstream = httpx.MockTransport(lambda _: httpx.Response(500))
+
+    try:
+        with sentry_sdk.start_transaction(name="manager-check"):
+            try:
+                with httpx.Client(transport=upstream) as client:
+                    client.get(
+                        "https://mitxonline.invalid/check/", params={"user_global_id": caller_id}
+                    ).raise_for_status()
+            except httpx.HTTPStatusError as exc:
+                sentry_sdk.capture_exception(exc)
+        sentry_sdk.flush()
+    finally:
+        sentry_sdk.get_global_scope().set_client(None)
+
+    sent = "".join(transport.envelopes)
+    assert "user_global_id=[Filtered]" in sent
+    assert caller_id not in sent

@@ -13,6 +13,7 @@ import sentry_sdk
 from sentry_sdk.integrations.fastapi import FastApiIntegration
 from sentry_sdk.integrations.logging import LoggingIntegration
 from sentry_sdk.integrations.starlette import StarletteIntegration
+from sentry_sdk.scrubber import DEFAULT_DENYLIST, EventScrubber
 from sentry_sdk.types import Event, Hint
 
 log = logging.getLogger(__name__)
@@ -20,6 +21,9 @@ log = logging.getLogger(__name__)
 # These occur when a shutdown is happening (usually caused by a SIGTERM) —
 # expected, not worth reporting to Sentry.
 _SHUTDOWN_ERRORS = (SystemExit,)
+
+# Gateway headers carrying identity or tokens, which the SDK's own list misses.
+_CREDENTIAL_HEADERS = ["x-userinfo", "x-access-token", "x-id-token", "x-raw-id-token"]
 
 
 # Postgres appends a DETAIL line to constraint violations that echoes the whole
@@ -32,6 +36,11 @@ _SHUTDOWN_ERRORS = (SystemExit,)
 # frame locals and non-string logging params during serialization, so there the
 # DETAIL line arrives as "...constraint\\nDETAIL: ..." inside a repr string.
 _PG_DETAIL_RE = re.compile(r"(\n|\\n)DETAIL:.*", re.DOTALL)
+
+
+# The caller's ID, which the MITx Online manager check sends as a query
+# parameter.  httpx puts the URL in its log line and in status error messages.
+_USER_ID_RE = re.compile(r"(user_global_id=)[^&\s'\"]+")
 
 
 def _scrub_pg_detail(text: str) -> str:
@@ -64,7 +73,7 @@ def _scrub_pg_details(event: Event) -> Event:
 def _scrub_node(node: Any) -> Any:  # noqa: ANN401 -- walks arbitrary JSON
     """Recurse through the serialized event, rewriting strings in place."""
     if isinstance(node, str):
-        return _scrub_pg_detail(node)
+        return _USER_ID_RE.sub(r"\1[Filtered]", _scrub_pg_detail(node))
     if isinstance(node, dict):
         for key, value in node.items():
             node[key] = _scrub_node(value)
@@ -105,6 +114,7 @@ def init_sentry(  # noqa: PLR0913 -- matches the org's established init_sentry()
         environment=environment,
         release=version,
         before_send=_before_send,
+        before_send_transaction=_before_send,
         # Request bodies are NOT gated on send_default_pii: the Starlette and
         # FastAPI integrations set request.data unconditionally
         # (StarletteRequestExtractor.extract_request_info) and this is the only
@@ -118,6 +128,10 @@ def init_sentry(  # noqa: PLR0913 -- matches the org's established init_sentry()
         # This service serves aggregated-only analytics (no individual
         # learner PII) — default to not sending request/user PII to Sentry.
         send_default_pii=False,
+        # Frame locals include the ASGI scope and request objects, whose raw
+        # headers carry credentials that no scrubber reaches.
+        include_local_variables=False,
+        event_scrubber=EventScrubber(denylist=[*DEFAULT_DENYLIST, *_CREDENTIAL_HEADERS]),
         traces_sample_rate=traces_sample_rate,
         profiles_sample_rate=profiles_sample_rate,
         integrations=[
