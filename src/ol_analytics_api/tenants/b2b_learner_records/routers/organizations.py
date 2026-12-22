@@ -108,7 +108,7 @@ UpdatedBefore = Annotated[
     ),
 ]
 IncludeInactive = Annotated[
-    bool, Query(description="Include deactivated enrollments (unenrolled, refunded, transferred).")
+    bool, Query(description="Include deactivated enrollments: unenrolled, refunded or transferred.")
 ]
 
 

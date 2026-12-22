@@ -75,10 +75,10 @@ paths:
         required: false
         schema:
           type: boolean
-          description: Include deactivated enrollments (unenrolled, refunded, transferred).
+          description: 'Include deactivated enrollments: unenrolled, refunded or transferred.'
           default: false
           title: Include Inactive
-        description: Include deactivated enrollments (unenrolled, refunded, transferred).
+        description: 'Include deactivated enrollments: unenrolled, refunded or transferred.'
       - name: limit
         in: query
         required: false
@@ -195,10 +195,10 @@ paths:
         required: false
         schema:
           type: boolean
-          description: Include deactivated enrollments (unenrolled, refunded, transferred).
+          description: 'Include deactivated enrollments: unenrolled, refunded or transferred.'
           default: false
           title: Include Inactive
-        description: Include deactivated enrollments (unenrolled, refunded, transferred).
+        description: 'Include deactivated enrollments: unenrolled, refunded or transferred.'
       - name: limit
         in: query
         required: false
